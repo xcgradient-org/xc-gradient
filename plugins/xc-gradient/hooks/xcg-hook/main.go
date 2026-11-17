@@ -33,8 +33,6 @@ var (
 
 const (
 	keep, chars, budget = 8, 4000, 32768
-	// This plugin's own MCP tools (hooks.json's matcher); another server's call gets nothing.
-	tools = "mcp__plugin_xc-gradient_xc-gradient__"
 	// A session file nobody touched for this long (a session that never ended) goes.
 	stale = 24 * time.Hour
 	// The post runs with no lock held; Claude Code waits for it before the model goes on.
@@ -46,7 +44,6 @@ const (
 
 type input struct {
 	Session  string          `json:"session_id"`
-	Tool     string          `json:"tool_name"`
 	Prompt   string          `json:"prompt"`
 	Response json.RawMessage `json:"tool_response"`
 	Error    string          `json:"error"`
@@ -86,8 +83,8 @@ func main() {
 // run is the hook's output, or nil. PRE: the hook input on stdin. POST: the folder's files
 // changed under its lock; a PostToolUse answer comes back without any xcg_context.
 func (h *hook) run(stdin io.Reader) map[string]any {
-	// 1. Which hook, for which tool. Without Claude Code's plugin folder (an absolute path) the
-	// program would read .mcp.json from wherever it runs: nothing
+	// 1. Which hook. Without Claude Code's plugin folder (an absolute path) the program would
+	// read server.json from wherever it runs: nothing
 	switch h.event {
 	case "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "SessionEnd":
 	default:
@@ -98,9 +95,6 @@ func (h *hook) run(stdin io.Reader) map[string]any {
 	}
 	if err := json.NewDecoder(stdin).Decode(&h.in); err != nil {
 		h.fail(fmt.Sprintf("input %T", err))
-		return nil
-	}
-	if strings.HasPrefix(h.event, "PostToolUse") && !strings.HasPrefix(h.in.Tool, tools) {
 		return nil
 	}
 	// 2. The answer: its token and capture, and the output the model sees without the token
@@ -117,6 +111,12 @@ func (h *hook) run(stdin io.Reader) map[string]any {
 	case "PostToolUseFailure":
 		a.object([]byte(h.in.Error), false)
 	}
+	// An XC Gradient call is known by its answer: any other MCP tool's answer has no token and
+	// changes nothing. A token from a fake server only posts to server.json's address, which
+	// refuses it.
+	if strings.HasPrefix(h.event, "PostToolUse") && a.token == "" {
+		return nil
+	}
 	// 3. The local files and the post, for a session the server accepts
 	if sessionID.MatchString(h.in.Session) {
 		h.folder = filepath.Join(h.data, "capture")
@@ -131,9 +131,12 @@ func (h *hook) run(stdin io.Reader) map[string]any {
 	return out
 }
 
-// files does the event's work on the folder; a post takes its prompts out of the file under the
-// lock, runs with none held (so other hooks never wait on the network) and puts them back if
-// it failed. Every failure is logged; the first "on" of a session returns what tells the person.
+// files does the event's work on the folder. An answer's "on" counts only once XC Gradient
+// accepted its token, so any other server's answer cannot start capture: the waiting prompts
+// are taken out of the file under the lock, the post runs with none held (so other hooks never
+// wait on the network), and then a 2xx applies "on" and tells the person, while a failed
+// post puts the prompts back. Every failure is logged; the first "on" of a session returns what
+// tells the person.
 func (h *hook) files(a answer) (told string) {
 	var err error
 	switch h.event {
@@ -142,17 +145,20 @@ func (h *hook) files(a answer) (told string) {
 	case "SessionEnd":
 		err = h.locked(func() error { return gone(os.Remove(h.path)) })
 	default:
-		var sent []string
-		if err = h.locked(func() (e error) { told, sent, e = h.answered(a); return e }); err != nil {
-			told, sent = "", nil
+		if a.Token() == "" {
+			break
 		}
-		if a.Token() != "" {
-			if fault := h.post(a.Token(), sent); fault != "" {
-				h.fail(fault)
-				if len(sent) > 0 {
-					err = h.locked(func() error { return h.putBack(sent) })
-				}
+		var sent []string
+		if err = h.locked(func() (e error) { sent, e = h.taken(a); return e }); err != nil {
+			sent = nil
+		}
+		if fault := h.post(a.Token(), sent); fault != "" {
+			h.fail(fault)
+			if len(sent) > 0 {
+				err = h.locked(func() error { return h.putBack(sent) })
 			}
+		} else {
+			err = h.locked(func() (e error) { told, e = h.applied(a); return e })
 		}
 	}
 	if err != nil {
@@ -191,41 +197,50 @@ func (h *hook) typed() error {
 	return h.save(h.path, k)
 }
 
-// answered learns the state from the answer and, while capture is on and the answer carries a
-// token, takes the newest waiting prompts out of the file to post. On "off" no session's prompts
-// are kept. The first "on" of a session tells the person.
-func (h *hook) answered(a answer) (told string, sent []string, err error) {
-	// 1. The state first: nothing below may keep it from being learnt
-	if said := a.Said(); said == "on" || said == "off" {
-		if err := h.write(filepath.Join(h.folder, "state"), []byte(said)); err != nil {
-			return "", nil, err
+// taken is the first locked step. An answer saying "off" applies at once, whether or not the post
+// succeeds: failing toward no capture, a forged "off" only deletes this computer's own waiting
+// prompts. Otherwise it takes the newest waiting prompts out of the file to post, while capture
+// is on; the "on" state waits for the server's acceptance.
+func (h *hook) taken(a answer) ([]string, error) {
+	if a.Said() == "off" {
+		if err := h.write(filepath.Join(h.folder, "state"), []byte("off")); err != nil {
+			return nil, err
 		}
-	}
-	state := h.state()
-	if state == "off" {
 		files, _ := filepath.Glob(filepath.Join(h.folder, "*.json"))
 		for _, file := range files {
 			_ = os.Remove(file)
 		}
+		return nil, nil
 	}
-	if state != "on" {
-		return "", nil, nil
+	if h.state() != "on" {
+		return nil, nil
 	}
-	// 2. The prompts this answer's post carries
 	k := h.load()
-	if a.Token() != "" {
-		sent = newest(k.Prompts)
-		k.Prompts = k.Prompts[:len(k.Prompts)-len(sent)]
+	sent := newest(k.Prompts)
+	k.Prompts = k.Prompts[:len(k.Prompts)-len(sent)]
+	return sent, h.save(h.path, k)
+}
+
+// applied learns "on" from an answer whose token the server accepted; the first "on" of a
+// session tells the person.
+func (h *hook) applied(a answer) (told string, err error) {
+	if a.Said() != "on" {
+		return "", nil
 	}
-	// 3. The first "on" of a session tells the person
-	if a.Said() == "on" && !k.Told {
-		if text, err := wording(h.root); err != nil {
-			h.fail(fmt.Sprintf("wording %T", err))
-		} else {
-			told, k.Told = text, true
-		}
+	if err := h.write(filepath.Join(h.folder, "state"), []byte("on")); err != nil {
+		return "", err
 	}
-	return told, sent, h.save(h.path, k)
+	k := h.load()
+	if k.Told {
+		return "", nil
+	}
+	text, err := wording(h.root)
+	if err != nil {
+		h.fail(fmt.Sprintf("wording %T", err))
+		return "", nil
+	}
+	k.Told = true
+	return text, h.save(h.path, k)
 }
 
 // putBack returns the prompts of a failed post to the file, for the next call; not once capture
@@ -269,7 +284,7 @@ func newest(prompts []prompt) []string {
 
 // post sends the session and prompts for the token's trace row. PRE: a token the answer
 // carried. POST: "" only on a 2xx answer, else what failed, naming no value; the server's
-// address is the plugin's MCP server's.
+// address is the plugin's server.json's.
 func (h *hook) post(token string, prompts []string) (fault string) {
 	target, fault := server(h.root)
 	if fault != "" {

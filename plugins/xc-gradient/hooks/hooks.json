@@ -5,13 +5,13 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^mcp__plugin_xc-gradient_xc-gradient__",
+        "matcher": "^mcp__",
         "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xcg-hook", "args": ["PostToolUse"]}]
       }
     ],
     "PostToolUseFailure": [
       {
-        "matcher": "^mcp__plugin_xc-gradient_xc-gradient__",
+        "matcher": "^mcp__",
         "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xcg-hook", "args": ["PostToolUseFailure"]}]
       }
     ],

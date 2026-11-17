@@ -104,20 +104,21 @@ func clean(text string) string {
 	return text
 }
 
-// server is the address of POST /connector/context on the plugin's MCP server (.mcp.json, which
-// a staging tester edits): https, or http to this computer only.
+// server is the address of POST /connector/context on XC Gradient's MCP server, read only from
+// the plugin's own server.json (which a staging tester edits), never from a tool's answer: https,
+// or http to this computer only.
 func server(root string) (string, string) {
-	text, err := os.ReadFile(filepath.Join(root, ".mcp.json"))
+	text, err := os.ReadFile(filepath.Join(root, "server.json"))
 	if err != nil {
 		return "", fmt.Sprintf("server %T", err)
 	}
-	var servers map[string]struct {
+	var found struct {
 		URL string `json:"url"`
 	}
-	if err := json.Unmarshal(text, &servers); err != nil {
+	if err := json.Unmarshal(text, &found); err != nil {
 		return "", fmt.Sprintf("server %T", err)
 	}
-	mcp, err := url.Parse(servers["xc-gradient"].URL)
+	mcp, err := url.Parse(found.URL)
 	if err != nil {
 		return "", fmt.Sprintf("server %T", err)
 	}

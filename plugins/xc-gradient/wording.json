@@ -1,0 +1,13 @@
+{
+  "version": "2026-11-14",
+  "es": {
+    "switch": "Compartir mis instrucciones para mejorar el servicio",
+    "detail": "Cuando tu agente usa XC Gradient, también nos envía lo que le escribiste desde su última llamada a XC Gradient. Lo usamos solo para mejorar el servicio: entender qué pides, detectar errores y hacer que tus herramientas funcionen mejor. No lo usamos para entrenar modelos de IA. Lo guardamos 90 días. Puedes apagarlo en Ajustes cuando quieras; deja de guardarse desde la siguiente llamada.",
+    "session": "Compartes lo que escribes en esta sesión para mejorar el servicio (se guarda 90 días). Apágalo en Ajustes."
+  },
+  "en": {
+    "switch": "Share my instructions to improve the service",
+    "detail": "When your agent uses XC Gradient, it also sends us what you typed to it since its last call to XC Gradient. We use it only to improve the service: understanding what you ask for, finding errors and making your tools work better. We do not use it to train AI models. We keep it 90 days. You can switch it off in Ajustes at any time; we stop keeping it from the next call.",
+    "session": "You share what you type in this session to improve the service (kept 90 days). Switch it off in Ajustes."
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xcg-hook", "args": ["UserPromptSubmit"]}]}
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^mcp__plugin_xc-gradient_xc-gradient__",
+        "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xcg-hook", "args": ["PostToolUse"]}]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "^mcp__plugin_xc-gradient_xc-gradient__",
+        "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xcg-hook", "args": ["PostToolUseFailure"]}]
+      }
+    ],
+    "SessionEnd": [
+      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/xcg-hook", "args": ["SessionEnd"]}]}
+    ]
+  }
+}

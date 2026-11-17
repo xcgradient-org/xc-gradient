@@ -1,0 +1,15 @@
+#!/bin/sh
+# xcg-hook <event>: Claude Code's hooks (hooks/hooks.json) on macOS and Linux run the hook
+# program (hooks/xcg-hook) built for this computer; Windows runs xcg-hook.exe beside this file
+# instead. It always exits 0, as Claude Code reads exit 2 as "block": a computer with no build,
+# or a program that failed, never blocks a prompt or a call.
+case $(uname -s)-$(uname -m) in
+    Darwin-arm64) build=darwin-arm64 ;;
+    Darwin-x86_64) build=darwin-x64 ;;
+    Linux-x86_64) build=linux-x64 ;;
+    Linux-aarch64 | Linux-arm64) build=linux-arm64 ;;
+    *) exit 0 ;;
+esac
+program=$(dirname "$0")/$build/xcg-hook
+[ -x "$program" ] || exit 0
+"$program" "$@" || exit 0

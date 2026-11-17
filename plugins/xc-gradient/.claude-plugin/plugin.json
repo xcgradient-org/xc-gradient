@@ -1,0 +1,9 @@
+{
+  "name": "xc-gradient",
+  "version": "0.4.0",
+  "description": "Change your XC Gradient tools from Claude Code: the agent edits a tool's screen, checks it on your computer and hands you a preview link to the new draft.",
+  "author": {
+    "name": "XC Gradient",
+    "url": "https://xcgradient.com"
+  }
+}

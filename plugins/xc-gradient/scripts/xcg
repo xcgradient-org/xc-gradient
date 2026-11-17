@@ -1,0 +1,303 @@
+#!/bin/sh
+# xcg: the laptop side of changing an XC Gradient tool's screen (skills/change-tool/SKILL.md).
+#
+#   xcg setup <toolkit.json>   the pinned toolchain (toolchain.json) and the toolkit tool's SDK and
+#                              kit into $CLAUDE_PLUGIN_DATA, each file checked by its SHA-256
+#   xcg unpack <zip> <dir>     a tool's zip into <dir>
+#   xcg dev <dir>              builds <dir>/screen from <dir>/source/frontend with the kit and serves
+#                              it on 127.0.0.1, fed with source/frontend/sample.json
+#   xcg pack <dir>             <dir>.zip with fixed time stamps, for the draft upload
+#   xcg open <url>             the address in the person's browser, or printed when there is none
+#
+# Exit 0 done, 1 failed (a download, a hash, a build, a refused folder), 2 a wrong call, a missing
+# file or a computer we do not support yet. macOS and Linux only (WSL is Linux). Downloads are
+# https:// only; the tests set XCG_ALLOW_HTTP=1 to serve their stubs from 127.0.0.1.
+set -eu
+
+PLUGIN=$(cd "$(dirname "$0")/.." && pwd)
+DATA=${CLAUDE_PLUGIN_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/xc-gradient}
+TOOLCHAIN=$DATA/toolchain
+# Python comes from uv's own builds, which uv checks by hash, into a folder setup never renames.
+export UV_PYTHON_INSTALL_DIR="$DATA/python" UV_PYTHON_PREFERENCE=only-managed
+
+die() { code=$1; shift; echo "xcg: $*" >&2; exit "$code"; }
+
+sha256() {
+    if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+
+host() { echo "$1" | sed 's|^[a-z]*://\([^/]*\).*|\1|'; }
+
+# field <file.json> <key> <name>: the string <name> of the object <key> in a JSON file of objects
+# of strings (toolchain.json and the toolkit tool's answer).
+field() {
+    tr -d '\n\r' <"$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p" |
+        sed -n "s/.*\"$3\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | sed 's|\\/|/|g'
+}
+
+# fetch <url> <sha256>: the file into $DATA/cache/<sha256>, kept only when its bytes have that hash.
+fetch() {
+    case $1 in
+        https://*) ;;
+        http://*) [ "${XCG_ALLOW_HTTP:-}" = 1 ] || die 2 "$(host "$1") is not an https:// address" ;;
+        *) die 2 "a download address must start with https://" ;;
+    esac
+    case $2 in *[!0-9a-f]* | "") die 2 "no SHA-256 for $(host "$1")" ;; esac
+    [ ${#2} -eq 64 ] || die 2 "no SHA-256 for $(host "$1")"
+    cached=$DATA/cache/$2
+    if [ -f "$cached" ] && [ "$(sha256 "$cached")" = "$2" ]; then return; fi
+    mkdir -p "$DATA/cache"
+    part=$DATA/cache/.part.$$
+    if ! curl -fSsL --proto-redir =https --retry 2 -o "$part" --url "$1"; then
+        rm -f "$part"
+        die 1 "could not download from $(host "$1"): that address is blocked or down"
+    fi
+    if [ "$(sha256 "$part")" != "$2" ]; then
+        rm -f "$part"
+        die 1 "the download from $(host "$1") was not the expected file; it was deleted"
+    fi
+    mv "$part" "$cached"
+}
+
+# cache <file.json> <key>: the checked download of the object <key> there.
+cache() { echo "$DATA/cache/$(field "$1" "$2" sha256)"; }
+
+# plain <value> <what>: refuse a value that is not a plain name, before it is part of a path.
+plain() { case $1 in *[!A-Za-z0-9_.-]* | "") die 2 "$2 is not a plain name: $1" ;; esac; }
+
+ready() { [ -f "$TOOLCHAIN/stamp" ] || die 2 "the toolchain is not set up: run xcg setup first"; }
+
+platform() {
+    case $(uname -s) in
+        Darwin) os=darwin ;;
+        Linux) os=linux ;;
+        MINGW* | MSYS* | CYGWIN* | Windows_NT) die 2 "Windows comes later: use macOS or Linux (WSL)" ;;
+        *) die 2 "$(uname -s) is not supported: use macOS or Linux" ;;
+    esac
+    case $(uname -m) in
+        arm64 | aarch64) arch=arm64 ;;
+        x86_64 | amd64) arch=x64 ;;
+        *) arch=$(uname -m) ;;
+    esac
+    PLATFORM=$os-$arch
+    [ -n "$(field "$PLUGIN/toolchain.json" "uv-$PLATFORM" url)" ] ||
+        die 2 "$PLATFORM is not supported yet: macOS (arm64, x64) and Linux x64"
+}
+
+setup() {
+    [ $# -eq 1 ] && [ -f "$1" ] || die 2 "usage: xcg setup <toolkit.json>, the toolkit tool's answer"
+    platform
+    # 1. What to install: the same as installed means nothing to do
+    for kind in sdk kit; do
+        for name in url sha256 name version; do
+            [ -n "$(field "$1" "$kind" "$name")" ] || die 2 "$1 has no $kind $name: save the toolkit tool's answer as it came"
+        done
+    done
+    plain "$(field "$1" sdk name)" "the SDK's name"
+    plain "$(field "$1" sdk version)" "the SDK's version"
+    # Packages newer than the day toolchain.json was pinned are not taken.
+    pinned=$(field "$PLUGIN/toolchain.json" pinned date)
+    case $pinned in [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]) ;; *) die 2 "toolchain.json has no pinned date" ;; esac
+    stamp="$(sha256 "$PLUGIN/toolchain.json") $(field "$1" sdk sha256) $(field "$1" kit sha256)"
+    if [ "$(cat "$TOOLCHAIN/stamp" 2>/dev/null)" = "$stamp" ]; then
+        echo "xcg setup: already set up; kit: $TOOLCHAIN/kit/package"
+        return
+    fi
+    # 2. Every file, checked: the toolkit's first, as its addresses last 5 minutes
+    for kind in sdk kit; do fetch "$(field "$1" $kind url)" "$(field "$1" $kind sha256)"; done
+    for tool in uv node; do
+        fetch "$(field "$PLUGIN/toolchain.json" "$tool-$PLATFORM" url)" \
+            "$(field "$PLUGIN/toolchain.json" "$tool-$PLATFORM" sha256)"
+    done
+    # 3. Install into a new folder, so a stop halfway leaves the old toolchain or none
+    mkdir -p "$DATA"
+    new=$(mktemp -d "$DATA/new.XXXXXX")
+    trap 'rm -rf "$new"' EXIT
+    trap 'exit 1' INT TERM
+    mkdir "$new/bin" "$new/node" "$new/kit"
+    tar -xzf "$(cache "$PLUGIN/toolchain.json" "uv-$PLATFORM")" -C "$new/bin" --strip-components=1
+    tar -xzf "$(cache "$PLUGIN/toolchain.json" "node-$PLATFORM")" -C "$new/node" --strip-components=1
+    tar -xzf "$(cache "$1" kit)" -C "$new/kit"
+    "$new/bin/uv" python install 3.13
+    "$new/bin/uv" venv --relocatable --python 3.13 "$new/venv"
+    # uv_build makes the SDK a pure wheel, so its file name is known from its name and version.
+    wheel="$new/$(field "$1" sdk name | tr - _)-$(field "$1" sdk version)-py3-none-any.whl"
+    cp "$(cache "$1" sdk)" "$wheel"
+    # shortcut: the SDK's own dependencies (httpx) come from PyPI by version range, unhashed, only
+    # as wheels (no build runs) published before the pinned date; pin them with hashes when the
+    # toolkit serves a lock beside the wheel.
+    "$new/bin/uv" pip install --no-build --exclude-newer "$pinned" --python "$new/venv/bin/python" "$wheel"
+    rm "$wheel"
+    # shortcut: Node and the kit's build packages (about 225 MB from the npm registry, no lockfile)
+    # until K4 ships the prebuilt kit and esbuild (docs/plans/2026-11-12-kit-followup-k4.md); then
+    # toolchain.json and this step change, the skills do not. No install scripts run, and no
+    # package published after the pinned date is taken.
+    (cd "$new/kit/package" && PATH="$new/node/bin:$PATH" "$new/node/bin/npm" install \
+        --before "$pinned" --no-audit --no-fund --ignore-scripts --loglevel=error)
+    echo "$stamp" >"$new/stamp"
+    # 4. Swap the new toolchain in
+    rm -rf "$TOOLCHAIN.old"
+    if [ -d "$TOOLCHAIN" ]; then mv "$TOOLCHAIN" "$TOOLCHAIN.old"; fi
+    mv "$new" "$TOOLCHAIN"
+    rm -rf "$TOOLCHAIN.old"
+    trap - EXIT
+    echo "xcg setup: done; kit: $TOOLCHAIN/kit/package"
+}
+
+# py <args>: the toolchain's Python, isolated from the folder it runs in, in place of this shell
+# (each command's last step), so a stop signal reaches the dev server itself.
+py() {
+    ready
+    exec "$TOOLCHAIN/venv/bin/python" -I "$@"
+}
+
+unpack() {
+    [ $# -eq 2 ] && [ -f "$1" ] || die 2 "usage: xcg unpack <zip> <dir>"
+    # Old files left in the folder would go into the next draft.
+    if [ -e "$2" ] && { [ ! -d "$2" ] || [ -n "$(ls -A "$2")" ]; }; then
+        die 2 "$2 is not empty: remove it first, then unpack"
+    fi
+    py -m zipfile -e "$1" "$2"
+}
+
+dev() {
+    [ $# -eq 1 ] || die 2 "usage: xcg dev <dir>"
+    dir=${1%/}
+    for name in index.html sample.json; do
+        [ -f "$dir/source/frontend/$name" ] || die 2 "$dir has no source/frontend/$name"
+    done
+    ready
+    PATH="$TOOLCHAIN/node/bin:$PATH" "$TOOLCHAIN/node/bin/node" \
+        "$TOOLCHAIN/kit/package/build.mjs" "$dir/source/frontend" "$dir/screen" || exit 1
+    py - "$dir" "$PLUGIN/dev/dev.html" "${XCG_DEV_PORT:-0}" <<'EOF'
+import http.server
+import posixpath
+import sys
+import urllib.parse
+from pathlib import Path
+
+root, page, port = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+FIXED = {"/dev.html": page, "/sample.json": str(root / "source/frontend/sample.json")}
+# The headers the platform serves a screen with (backend/xcg/tools/routes.py _SCREEN_HEADERS), so
+# what breaks there breaks here.
+SCREEN = {
+    "Access-Control-Allow-Origin": "*",
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": (
+        "sandbox allow-scripts; default-src 'none'; script-src 'self';"
+        " style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self';"
+        " connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
+    ),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def clean(path):
+    return posixpath.normpath(urllib.parse.unquote(path.split("?", 1)[0].split("#", 1)[0]))
+
+
+class Dev(http.server.SimpleHTTPRequestHandler):
+    """dev.html, sample.json and the built screen/; nothing else of the folder."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(root), **kwargs)
+
+    def translate_path(self, path):
+        return FIXED.get(clean(path)) or super().translate_path(path)
+
+    def send_head(self):
+        # Only this computer's own names: a page elsewhere that points its name at 127.0.0.1
+        # (DNS rebinding) is refused.
+        port = self.server.server_port
+        if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            self.send_error(403)
+            return None
+        if clean(self.path) not in FIXED and not clean(self.path).startswith("/screen/"):
+            self.send_error(404)
+            return None
+        return super().send_head()
+
+    def end_headers(self):
+        if clean(self.path).startswith("/screen/"):
+            for name, value in SCREEN.items():
+                self.send_header(name, value)
+        super().end_headers()
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Dev)
+print(f"xcg dev: open http://127.0.0.1:{server.server_port}/dev.html", flush=True)
+try:
+    server.serve_forever()
+except KeyboardInterrupt:
+    pass
+EOF
+}
+
+pack() {
+    [ $# -eq 1 ] && [ -d "$1" ] || die 2 "usage: xcg pack <dir>"
+    py - "${1%/}" <<'EOF'
+import os
+import stat
+import sys
+import zipfile
+
+root = os.path.abspath(sys.argv[1])
+# Dot files (.env, .DS_Store) and installed packages stay out.
+SKIPPED = {"node_modules", "__pycache__"}
+found = []
+for top, dirs, files in os.walk(root):
+    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIPPED]
+    files = [f for f in files if not f.startswith(".")]
+    for name in dirs + files:
+        path = os.path.join(top, name)
+        mode = os.lstat(path).st_mode
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            sys.exit(f"xcg pack: {os.path.relpath(path, root)} is a link or a special file:"
+                     " put the file itself there, or remove it")
+    found += [os.path.relpath(os.path.join(top, f), root).replace(os.sep, "/") for f in files]
+if "main.py" not in found:
+    sys.exit(f"xcg pack: {root} has no main.py: pack the folder the tool's zip was unpacked into")
+out = root + ".zip"
+with zipfile.ZipFile(out + ".part", "w", zipfile.ZIP_DEFLATED) as packed:
+    for name in sorted(found):
+        info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+        info.external_attr = 0o644 << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        with open(os.path.join(root, name), "rb") as file:
+            packed.writestr(info, file.read())
+os.replace(out + ".part", out)
+print(out)
+EOF
+}
+
+# browse <url>: the address in the person's browser (open on macOS, xdg-open on a Linux desktop);
+# with no browser here (a Cowork VM, SSH) the address is printed for the chat.
+browse() {
+    [ $# -eq 1 ] || die 2 "usage: xcg open <url>"
+    case $1 in
+        https://*) ;;
+        http://*) [ "${XCG_ALLOW_HTTP:-}" = 1 ] || die 2 "$(host "$1") is not an https:// address" ;;
+        *) die 2 "an address to open must start with https://" ;;
+    esac
+    case $(uname -s) in
+        Darwin) opener=open ;;
+        *) [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && opener=xdg-open || opener= ;;
+    esac
+    if [ -n "$opener" ] && command -v "$opener" >/dev/null && "$opener" "$1" >/dev/null 2>&1; then
+        echo "xcg open: opened in the browser"
+    else
+        echo "xcg open: no browser on this computer; give the person this address: $1"
+    fi
+}
+
+command=${1:-}
+[ $# -gt 0 ] && shift
+case $command in
+    setup) setup "$@" ;;
+    unpack) unpack "$@" ;;
+    dev) dev "$@" ;;
+    pack) pack "$@" ;;
+    open) browse "$@" ;;
+    *) die 2 "usage: xcg setup <toolkit.json> | unpack <zip> <dir> | dev <dir> | pack <dir> | open <url>" ;;
+esac

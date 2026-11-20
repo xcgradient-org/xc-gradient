@@ -20,6 +20,11 @@ TOOLCHAIN=$DATA/toolchain
 # Python comes from uv's own builds, which uv checks by hash, into a folder setup never renames.
 export UV_PYTHON_INSTALL_DIR="$DATA/python" UV_PYTHON_PREFERENCE=only-managed
 
+# The limits of a tool zip: the same numbers as MAX_FILES and MAX_UNPACKED_BYTES in backend/xcg/tools/zips.py
+# (a test checks they agree; this script cannot import the backend).
+MAX_FILES=1000
+MAX_UNPACKED_BYTES=104857600
+
 die() { code=$1; shift; echo "xcg: $*" >&2; exit "$code"; }
 
 sha256() {
@@ -157,6 +162,23 @@ unpack() {
     if [ -e "$2" ] && { [ ! -d "$2" ] || [ -n "$(ls -A "$2")" ]; }; then
         die 2 "$2 is not empty: remove it first, then unpack"
     fi
+    ready
+    # shortcut: the zip's declared sizes, which the platform's own check (zips.py) reads too; upgrade
+    # if a zip that lies about them ever reaches a laptop.
+    # The check's exit code: 0 fits, 1 over a limit, 3 not a zip.
+    rc=0
+    "$TOOLCHAIN/venv/bin/python" -I - "$1" "$MAX_FILES" "$MAX_UNPACKED_BYTES" <<'PY' || rc=$?
+import sys
+import zipfile
+
+try:
+    infos = zipfile.ZipFile(sys.argv[1]).infolist()
+except zipfile.BadZipFile:
+    sys.exit(3)
+sys.exit(len(infos) > int(sys.argv[2]) or sum(i.file_size for i in infos) > int(sys.argv[3]))
+PY
+    [ "$rc" -ne 3 ] || die 2 "$1 is not a zip file (or it is corrupt): nothing was written"
+    [ "$rc" -eq 0 ] || die 2 "$1 has more than $MAX_FILES files or over $MAX_UNPACKED_BYTES bytes unpacked: nothing was written"
     py -m zipfile -e "$1" "$2"
 }
 

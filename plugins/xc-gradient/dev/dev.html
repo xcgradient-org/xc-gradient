@@ -4,17 +4,45 @@
 <title>xcg dev</title>
 <style>body { margin: 0 } iframe { border: 0; width: 100%; height: 100vh }</style>
 <!-- The screen as the web app opens it (web/src/workspace/ToolScreen.tsx): a sandboxed frame that
-     says "ready", then gets one "data" message (@xcg/look runtime.tsx `mount`), here sample.json. -->
+     says "ready", then gets one "data" message (@xcg/look runtime.tsx `mount`), here sample.json with
+     its `documents`. Its reads are answered from the sample too: `read_state` with those documents,
+     `read_clock` with `reads.read_clock.<what>` (else an empty list), any other read with
+     `reads.<type>` (else nothing). Writes are refused: a preview saves nothing. -->
 <iframe id="screen" src="screen/index.html" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
 <script>
   const frame = document.getElementById("screen");
   const sample = fetch("sample.json").then((answer) => answer.json());
+  // each request's answer type, as web/src/workspace/screenCalls.ts RESULT and ToolScreen.tsx name them
+  const RESULT = {
+    read_state: "state_result", save: "save_result", open_url: "open_url_result", download_document: "download_result",
+    open_tool: "open_tool_result", upload_document: "upload_result", start_run: "run_started", watch_run: "run_result",
+    read_run_file: "run_file_result", download_run_file: "download_result", save_file: "save_file_result",
+    read_tool_screen: "tool_screen_result", read_records: "records_result", add_record: "add_record_result",
+    change_record: "change_record_result", delete_record: "delete_record_result",
+    keep_local: "keep_local_result", read_local: "read_local_result",
+    read_clock: "clock_result", clock_tap: "clock_tap_result",
+  };
+  const READS = {
+    read_state: (json) => ({ documents: json.documents ?? {}, errors: [] }),
+    read_clock: (json, asked) => ({ json: json.reads?.read_clock?.[asked.what] ?? [] }),
+    read_records: (json) => ({ items: [], next: null, ...json.reads?.read_records }),
+    read_local: (json) => ({ value: json.reads?.read_local ?? null }),
+  };
   addEventListener("message", async (event) => {
-    if (event.source !== frame.contentWindow || event.data?.type !== "ready") return;
-    frame.contentWindow.postMessage({
-      type: "data", run_id: "sample", json: await sample, documents: {}, language: "es",
-      viewer: "", errors: [], rights: { run: false }, runs: [],
-    }, "*");
+    if (event.source !== frame.contentWindow) return;
+    const asked = event.data ?? {}, json = await sample;
+    if (asked.type === "ready") {
+      frame.contentWindow.postMessage({
+        type: "data", run_id: "sample", json, documents: json.documents ?? {}, language: "es",
+        viewer: "", errors: [], rights: { run: false }, runs: [],
+      }, "*");
+      return;
+    }
+    const type = RESULT[asked.type];
+    if (!type) return;
+    const read = READS[asked.type] ?? (asked.type.startsWith("read_") ? () => json.reads?.[asked.type] ?? {} : null);
+    frame.contentWindow.postMessage({ type, request_id: asked.request_id, ...(asked.document ? { document: asked.document } : {}),
+      ...(read ? { ok: true, ...read(json, asked) } : { ok: false, reason: "preview" }) }, "*");
   });
 </script>
 </html>

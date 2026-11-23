@@ -134,7 +134,7 @@ setup() {
     "$new/bin/uv" pip install --no-build --exclude-newer "$pinned" --python "$new/venv/bin/python" "$wheel"
     rm "$wheel"
     # shortcut: Node and the kit's build packages (about 225 MB from the npm registry, no lockfile)
-    # until K4 ships the prebuilt kit and esbuild (docs/plans/2026-11-12-kit-followup-k4.md); then
+    # until K4 ships the prebuilt kit and esbuild (issue https://gitlab.xcgradient.com/futuremigration/app/-/work_items/165); then
     # toolchain.json and this step change, the skills do not. No install scripts run, and no
     # package published after the pinned date is taken.
     (cd "$new/kit/package" && PATH="$new/node/bin:$PATH" "$new/node/bin/npm" install \

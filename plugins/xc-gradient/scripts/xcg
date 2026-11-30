@@ -200,7 +200,7 @@ from pathlib import Path
 
 root, page, port = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 FIXED = {"/dev.html": page, "/sample.json": str(root / "source/frontend/sample.json")}
-# The headers the platform serves a screen with (backend/xcg/tools/routes.py _SCREEN_HEADERS), so
+# The headers the platform serves a screen with (backend/xcg/tools/routes/__init__.py _SCREEN_HEADERS), so
 # what breaks there breaks here.
 SCREEN = {
     "Access-Control-Allow-Origin": "*",
